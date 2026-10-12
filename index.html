@@ -309,7 +309,7 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 
 <script>
-const PEOPLE = ["Mica", "Juanma", "Belu", "Dalma", "Flor", "Maru"];
+const PEOPLE = ["Mica", "Gian", "Belu", "Dalma", "Flor", "Maru"];
 const WEEKDAYS = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
 const WEEKDAYS_SHORT = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
 const MONTH_NAMES = ["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
@@ -456,14 +456,37 @@ function getPendingQueue() {
 }
 function setPendingQueue(q) { localStorage.setItem(PENDING_QUEUE_KEY, JSON.stringify(q)); updateModeFlag(); }
 
+// Junta dos copias de un mismo mes sin perder fichajes de ninguna: une las marcas
+// por persona+entrada y, si una copia tiene la salida y la otra no, se queda con la salida.
+function mergeSessions(a, b) {
+  const out = {};
+  [a, b].forEach(src => {
+    Object.keys(src || {}).forEach(date => {
+      if (!out[date]) out[date] = [];
+      (src[date] || []).forEach(s => {
+        const i = out[date].findIndex(x => x.person === s.person && x.in === s.in);
+        if (i === -1) out[date].push({ ...s });
+        else if (!out[date][i].out && s.out) out[date][i].out = s.out;
+      });
+    });
+  });
+  return out;
+}
+
 async function retryPendingQueue() {
   const queue = getPendingQueue();
   const keys = Object.keys(queue);
   if (keys.length === 0) return;
   for (const key of keys) {
     try {
-      const { error } = await sb.from('kv_store').upsert({ key, value: JSON.parse(queue[key]) });
+      const { data, error: getErr } = await sb.from('kv_store').select('value').eq('key', key).maybeSingle();
+      if (getErr) throw getErr;
+      const merged = mergeSessions(data && data.value ? data.value : {}, JSON.parse(queue[key]));
+      const { error } = await sb.from('kv_store').upsert({ key, value: merged });
       if (error) throw error;
+      localStorage.setItem(LOCAL_PREFIX + key, JSON.stringify(merged));
+      const monthStr = key.replace('fichero:', '');
+      if (monthCaches[monthStr]) monthCaches[monthStr] = merged;
       delete queue[key];
     } catch (e) { /* sigue pendiente */ }
   }
@@ -496,7 +519,15 @@ async function storageSet(key, valueObj) {
 
 async function storageGet(key) {
   const queue = getPendingQueue();
-  if (queue[key]) { try { return JSON.parse(queue[key]); } catch (e) {} }
+  if (queue[key]) {
+    let queued = {};
+    try { queued = JSON.parse(queue[key]); } catch (e) {}
+    try {
+      const { data, error } = await withTimeout(sb.from('kv_store').select('value').eq('key', key).maybeSingle(), 8000);
+      if (error) throw error;
+      return mergeSessions(data && data.value ? data.value : {}, queued);
+    } catch (e) { return queued; }
+  }
   try {
     const { data, error } = await withTimeout(sb.from('kv_store').select('value').eq('key', key).maybeSingle(), 8000);
     if (error) throw error;
